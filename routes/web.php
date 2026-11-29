@@ -137,6 +137,10 @@ Route::get('live-trades', [LiveTradeLogsController::class, 'index'])
     ->name('live-trades.index')
     ->middleware('auth');
 
+Route::get('live-trades/export', [LiveTradeLogsController::class, 'export'])
+    ->name('live-trades.export')
+    ->middleware('auth');
+
 Route::get('portfolio', [PortfolioController::class, 'index'])
     ->name('portfolio.index')
     ->middleware('auth');

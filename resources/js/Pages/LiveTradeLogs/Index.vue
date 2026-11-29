@@ -54,6 +54,9 @@
           <option value="failed">Failed</option>
         </select>
       </div>
+      <button type="button" class="btn-primary whitespace-nowrap" @click="exportCsv">
+        Export CSV
+      </button>
     </div>
 
     <div class="bg-white rounded-md shadow overflow-x-auto">
@@ -140,6 +143,11 @@ export default {
     },
   },
   methods: {
+    exportCsv() {
+      const params = new URLSearchParams(pickBy(this.form))
+      const query = params.toString()
+      window.location = query ? `/live-trades/export?${query}` : '/live-trades/export'
+    },
     formatWhen(iso) {
       if (!iso) return '—'
       return DateTime.fromISO(iso).toLocal().toFormat('MM/dd/yyyy h:mma')

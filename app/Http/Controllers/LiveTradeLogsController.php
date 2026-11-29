@@ -5,9 +5,11 @@ namespace App\Http\Controllers;
 use App\Models\LiveTradeLog;
 use App\Services\Binance\SpotEquityValuator;
 use App\Services\BinanceSpotAPI\Trade;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Request;
 use Inertia\Inertia;
 use Inertia\Response;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class LiveTradeLogsController extends Controller
 {
@@ -36,28 +38,22 @@ class LiveTradeLogsController extends Controller
                 'net_equity' => (float) ($summary->net_equity ?? 0),
                 'mean_equity_delta_pct' => (float) ($summary->mean_equity_delta_pct ?? 0),
             ],
-            'logs' => LiveTradeLog::query()
+            'logs' => $this->filteredLogsQuery()
                 ->with([
                     'coinArbitrage:id,coin_one_id,coin_two_id,coin_three_id',
                     'coinArbitrage.coin_one:id,symbol',
                     'coinArbitrage.coin_two:id,symbol',
                     'coinArbitrage.coin_three:id,symbol',
                 ])
-                ->when(Request::filled('status'), fn ($q) => $q->where('status', Request::input('status')))
                 ->orderByDesc('id')
                 ->paginate(25)
                 ->withQueryString()
                 ->through(function (LiveTradeLog $log) {
-                    $arb = $log->coinArbitrage;
-                    $path = $arb
-                        ? $arb->coin_one->symbol.' → '.$arb->coin_two->symbol.' → '.$arb->coin_three->symbol
-                        : '—';
-
                     return [
                         'id' => $log->id,
                         'created_at' => $log->created_at?->toIso8601String(),
                         'source' => $log->source,
-                        'path' => $path,
+                        'path' => $this->pathLabel($log),
                         'direction' => $log->direction,
                         'capital' => $log->capital,
                         'usdt_before' => $log->usdt_before,
@@ -78,6 +74,90 @@ class LiveTradeLogsController extends Controller
                 'status' => Request::input('status'),
             ],
         ]);
+    }
+
+    public function export(): StreamedResponse
+    {
+        $filename = 'live-trades-'.now()->format('Y-m-d-His').'.csv';
+
+        return response()->streamDownload(function () {
+            $out = fopen('php://output', 'w');
+
+            fputcsv($out, [
+                'id',
+                'created_at',
+                'path',
+                'direction',
+                'capital',
+                'usdt_before',
+                'usdt_after',
+                'usdt_delta',
+                'usdt_delta_pct',
+                'equity_before',
+                'equity_after',
+                'equity_delta',
+                'equity_delta_pct',
+                'sim_profit_pct',
+                'quote_age_ms',
+                'status',
+                'source',
+                'error',
+                'coin_arbitrage_id',
+            ]);
+
+            $query = $this->filteredLogsQuery()
+                ->with([
+                    'coinArbitrage:id,coin_one_id,coin_two_id,coin_three_id',
+                    'coinArbitrage.coin_one:id,symbol',
+                    'coinArbitrage.coin_two:id,symbol',
+                    'coinArbitrage.coin_three:id,symbol',
+                ])
+                ->orderByDesc('id');
+
+            foreach ($query->cursor() as $log) {
+                /** @var LiveTradeLog $log */
+                fputcsv($out, [
+                    $log->id,
+                    $log->created_at?->toIso8601String(),
+                    $this->pathLabel($log),
+                    $log->direction,
+                    $log->capital,
+                    $log->usdt_before,
+                    $log->usdt_after,
+                    $log->usdt_delta,
+                    $log->usdt_delta_pct,
+                    $log->equity_before,
+                    $log->equity_after,
+                    $log->equity_delta,
+                    $log->equity_delta_pct,
+                    $log->sim_profit_pct,
+                    $log->quote_age_ms,
+                    $log->status,
+                    $log->source,
+                    $log->error,
+                    $log->coin_arbitrage_id,
+                ]);
+            }
+
+            fclose($out);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+        ]);
+    }
+
+    protected function filteredLogsQuery(): Builder
+    {
+        return LiveTradeLog::query()
+            ->when(Request::filled('status'), fn ($q) => $q->where('status', Request::input('status')));
+    }
+
+    protected function pathLabel(LiveTradeLog $log): string
+    {
+        $arb = $log->coinArbitrage;
+
+        return $arb
+            ? $arb->coin_one->symbol.' → '.$arb->coin_two->symbol.' → '.$arb->coin_three->symbol
+            : '—';
     }
 
     /**
