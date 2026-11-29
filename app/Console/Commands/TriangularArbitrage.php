@@ -13,6 +13,8 @@ use App\Services\BinanceSpotAPI\Market;
 use App\Services\BinanceSpotAPI\Trade;
 use Illuminate\Console\Command;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 
 class TriangularArbitrage extends Command
@@ -461,6 +463,8 @@ class TriangularArbitrage extends Command
         string $source,
         array $meta = []
     ): LiveTradeLog {
+        $this->ensureUsdtForCapital($capitalUSDT);
+
         $trade = new Trade;
         $valuator = app(SpotEquityValuator::class);
         $beforeMap = $trade->portfolioBalancesMap();
@@ -539,6 +543,50 @@ class TriangularArbitrage extends Command
         }
 
         return $result['total'];
+    }
+
+    /**
+     * If free USDT can't cover the ticket, sweep leftovers first (cooldown so we don't hammer Convert).
+     */
+    protected function ensureUsdtForCapital(float $capitalUSDT): void
+    {
+        $needed = $capitalUSDT * 1.01;
+        $freeUsdt = (float) ((new Trade)->freeBalancesMap()['USDT'] ?? 0);
+        if ($freeUsdt + 1e-8 >= $needed) {
+            return;
+        }
+
+        $lockKey = 'binance:sweep-usdt:pretrade';
+        if (! Cache::add($lockKey, 1, now()->addMinutes(15))) {
+            $this->warn(sprintf(
+                'USDT short for ticket (free=%.4f need≈%.4f); sweep cooldown active',
+                $freeUsdt,
+                $needed
+            ));
+
+            return;
+        }
+
+        $this->warn(sprintf(
+            'USDT short for ticket (free=%.4f need≈%.4f); running binance:sweep-usdt --execute',
+            $freeUsdt,
+            $needed
+        ));
+
+        try {
+            Artisan::call('binance:sweep-usdt', ['--execute' => true]);
+            $output = trim(Artisan::output());
+            if ($output !== '') {
+                foreach (preg_split("/\r\n|\n|\r/", $output) as $line) {
+                    if ($line !== '') {
+                        $this->line('  [sweep] '.$line);
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->error('Pre-trade sweep failed: '.$e->getMessage());
+            report($e);
+        }
     }
 
     protected function setParams(CoinArbitrage $coin_arbitrage, float $capitalUSDT, string $direction = 'forward'): void
