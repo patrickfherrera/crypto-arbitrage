@@ -99,13 +99,15 @@ class ArbitrageLiveTrade extends TriangularArbitrage
         $quoteAgeMs = $this->maxQuoteAgeMs($prices);
         $maxAge = (int) config('binance.max_quote_age_ms', 300);
         $startUSDT = (float) $best['capital'];
-        $minExecute = (float) config('binance.min_execute_profit_pct', 0.05);
-        $minCapital = (float) config('binance.min_execute_capital', 3);
+        $minExecute = $this->minExecuteProfitPct($arb);
+        $minCapital = (float) config('binance.min_execute_capital', 10);
         $staleGreen = $best['profit_pct'] > 0 && $maxAge > 0 && $quoteAgeMs > $maxAge;
         $isGreen = $best['profit'] > 0 && ! $staleGreen;
+        $liveCapital = $this->clampLiveCapital($startUSDT > 0 ? $startUSDT : $configuredCapital);
         $passesGates = $isGreen
             && $best['profit_pct'] >= $minExecute
-            && $startUSDT >= $minCapital;
+            && $liveCapital >= $minCapital
+            && ! $this->liveTradeCooldownActive($arb->id);
 
         $this->table(
             ['field', 'value'],
@@ -113,9 +115,12 @@ class ArbitrageLiveTrade extends TriangularArbitrage
                 ['direction', $best['direction']],
                 ['profit_pct', number_format($best['profit_pct'], 6).'%'],
                 ['profit', number_format($best['profit'], 8)],
-                ['capital', number_format($startUSDT, 4)],
+                ['sim_capital', number_format($startUSDT, 4)],
+                ['live_capital', number_format($liveCapital, 4)],
+                ['min_execute_pct', number_format($minExecute, 4).'%'],
                 ['quote_age_ms', $quoteAgeMs],
                 ['stale', $staleGreen ? 'yes' : 'no'],
+                ['cooldown', $this->liveTradeCooldownActive($arb->id) ? 'yes' : 'no'],
                 ['passes_gates', $passesGates ? 'yes' : 'no'],
             ]
         );
@@ -128,12 +133,12 @@ class ArbitrageLiveTrade extends TriangularArbitrage
 
         if (! $passesGates && $this->option('force')) {
             $this->warn('--force: executing despite failed gates.');
-            if ($startUSDT <= 0) {
-                $startUSDT = $configuredCapital;
+            if ($liveCapital <= 0) {
+                $liveCapital = $this->clampLiveCapital($configuredCapital);
             }
         }
 
-        if (! $this->confirm("Execute LIVE {$best['direction']} on #{$arb->id} with ~{$startUSDT} USDT?", false)) {
+        if (! $this->confirm("Execute LIVE {$best['direction']} on #{$arb->id} with ~{$liveCapital} USDT?", false)) {
             $this->info('Aborted.');
 
             return self::SUCCESS;
@@ -141,7 +146,7 @@ class ArbitrageLiveTrade extends TriangularArbitrage
 
         $liveLog = $this->executeLiveWithUsdtLog(
             $arb,
-            $startUSDT,
+            $liveCapital,
             $best['direction'],
             'live_trade',
             [

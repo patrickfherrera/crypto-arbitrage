@@ -30,6 +30,9 @@ class TriangularArbitrage extends Command
 
     protected ?PendingRequest $binanceHttp = null;
 
+    /** Legs successfully submitted in the current live attempt. */
+    protected int $legsFilled = 0;
+
     protected function binance(): PendingRequest
     {
         return $this->binanceHttp ??= Http::baseUrl($this->apiUrl)
@@ -211,39 +214,65 @@ class TriangularArbitrage extends Command
             'updated_at' => now(),
         ]);
 
-        $minExecute = (float) config('binance.min_execute_profit_pct', 0.05);
-        $minCapital = (float) config('binance.min_execute_capital', 3);
+        $minExecute = $this->minExecuteProfitPct($coinArbitrage);
+        $minCapital = (float) config('binance.min_execute_capital', 10);
 
-        if (
-            $isGreen
-            && $best['profit_pct'] >= $minExecute
-            && $startUSDT >= $minCapital
-            && (int) $coinArbitrage->test_mode === 0
-        ) {
-            $this->info("✅ EXECUTE {$best['direction']} {$pct}% cap={$startUSDT} age={$quoteAgeMs}ms");
-            $liveLog = $this->executeLiveWithUsdtLog(
-                $coinArbitrage,
-                $startUSDT,
-                $best['direction'],
-                'daemon',
-                [
-                    'sim_profit_pct' => $best['profit_pct'],
-                    'quote_age_ms' => $quoteAgeMs,
-                ]
-            );
-            $this->info(sprintf(
-                'USDT %s → %s (delta %+0.8f / %+0.4f%%) | equity %+0.8f / %+0.4f%% [%s]',
-                number_format((float) $liveLog->usdt_before, 8),
-                number_format((float) ($liveLog->usdt_after ?? 0), 8),
-                (float) ($liveLog->usdt_delta ?? 0),
-                (float) ($liveLog->usdt_delta_pct ?? 0),
-                (float) ($liveLog->equity_delta ?? 0),
-                (float) ($liveLog->equity_delta_pct ?? 0),
-                $liveLog->status
-            ));
-        } else {
-            $this->warn("❌ {$best['direction']} {$pct}% profit={$best['profit']} cap={$startUSDT} age={$quoteAgeMs}ms");
+        if ((int) $coinArbitrage->test_mode !== 0) {
+            $this->warn("❌ test_mode {$best['direction']} {$pct}%");
+
+            return;
         }
+
+        if (! $isGreen || $best['profit_pct'] < $minExecute) {
+            $this->warn("❌ {$best['direction']} {$pct}% < min {$minExecute}% (or not green) age={$quoteAgeMs}ms");
+
+            return;
+        }
+
+        if ($this->liveTradeCooldownActive($coinArbitrage->id)) {
+            $this->warn("❌ cooldown active — skip live {$best['direction']} {$pct}%");
+
+            return;
+        }
+
+        $liveCapital = $this->clampLiveCapital($startUSDT);
+        if ($liveCapital + 1e-8 < $minCapital) {
+            $this->ensureUsdtForCapital($minCapital);
+            $liveCapital = $this->clampLiveCapital($startUSDT);
+        }
+
+        if ($liveCapital + 1e-8 < $minCapital) {
+            $this->warn(sprintf(
+                '❌ USDT too low for ticket (live=%.4f min=%.4f sim_cap=%.4f)',
+                $liveCapital,
+                $minCapital,
+                $startUSDT
+            ));
+
+            return;
+        }
+
+        $this->info("✅ EXECUTE {$best['direction']} {$pct}% cap={$liveCapital} (sim={$startUSDT}) age={$quoteAgeMs}ms");
+        $liveLog = $this->executeLiveWithUsdtLog(
+            $coinArbitrage,
+            $liveCapital,
+            $best['direction'],
+            'daemon',
+            [
+                'sim_profit_pct' => $best['profit_pct'],
+                'quote_age_ms' => $quoteAgeMs,
+            ]
+        );
+        $this->info(sprintf(
+            'USDT %s → %s (delta %+0.8f / %+0.4f%%) | equity %+0.8f / %+0.4f%% [%s]',
+            number_format((float) $liveLog->usdt_before, 8),
+            number_format((float) ($liveLog->usdt_after ?? 0), 8),
+            (float) ($liveLog->usdt_delta ?? 0),
+            (float) ($liveLog->usdt_delta_pct ?? 0),
+            (float) ($liveLog->equity_delta ?? 0),
+            (float) ($liveLog->equity_delta_pct ?? 0),
+            $liveLog->status
+        ));
     }
 
     /**
@@ -464,6 +493,7 @@ class TriangularArbitrage extends Command
         array $meta = []
     ): LiveTradeLog {
         $this->ensureUsdtForCapital($capitalUSDT);
+        $capitalUSDT = $this->clampLiveCapital($capitalUSDT);
 
         $trade = new Trade;
         $valuator = app(SpotEquityValuator::class);
@@ -483,14 +513,17 @@ class TriangularArbitrage extends Command
             'status' => 'failed',
         ]);
 
+        $this->legsFilled = 0;
         $error = null;
+        $status = 'completed';
+
         try {
             $this->setParams($coinArbitrage, $capitalUSDT, $direction);
-            $status = 'completed';
         } catch (\Throwable $e) {
             $error = $e->getMessage();
-            $status = 'partial';
-            $this->error('Live execute failed (may be partial): '.$error);
+            // Honest status: partial only if at least one leg filled.
+            $status = $this->legsFilled >= 1 ? 'partial' : 'failed';
+            $this->error("Live execute {$status} (legs={$this->legsFilled}): ".$error);
             report($e);
         }
 
@@ -525,6 +558,11 @@ class TriangularArbitrage extends Command
             'error' => $error,
             'balances_after' => $interesting,
         ]);
+
+        if ($error && $this->legsFilled >= 1) {
+            $this->armPartialCooldown($coinArbitrage->id);
+            $this->unwindAfterPartial();
+        }
 
         return $log->fresh();
     }
@@ -593,6 +631,7 @@ class TriangularArbitrage extends Command
     {
         $trade = new Trade;
         $balances = $trade->freeBalancesMap();
+        $this->legsFilled = 0;
 
         if ($direction === 'reverse') {
             $legs = [
@@ -614,8 +653,32 @@ class TriangularArbitrage extends Command
             $capitalUSDT = $bumped;
         }
 
+        // Never size leg 1 above spendable free USDT (bump can overshoot cash).
+        $freeUsdt = (float) ($balances['USDT'] ?? 0);
+        $spendable = max(0.0, $freeUsdt * 0.99 - (float) config('binance.usdt_reserve', 1));
+        if ($capitalUSDT > $spendable + 1e-8) {
+            $this->warn(sprintf(
+                'Clamping live capital %.4f → %.4f (free USDT %.4f)',
+                $capitalUSDT,
+                $spendable,
+                $freeUsdt
+            ));
+            $capitalUSDT = $spendable;
+        }
+
+        $minCapital = (float) config('binance.min_execute_capital', 10);
+        if ($capitalUSDT + 1e-8 < $minCapital) {
+            throw new \RuntimeException(sprintf(
+                'Live capital %.4f below min_execute_capital %.4f after USDT clamp.',
+                $capitalUSDT,
+                $minCapital
+            ));
+        }
+
         foreach ($legs as $index => [$coin, $priceSide]) {
             if ($index > 0) {
+                // Let fills settle, then size from actual free balances (post-fee).
+                usleep(350_000);
                 $balances = $trade->freeBalancesMap();
             }
 
@@ -646,6 +709,7 @@ class TriangularArbitrage extends Command
                 );
             }
 
+            $this->legsFilled++;
             $this->info($body);
         }
     }
@@ -893,15 +957,96 @@ class TriangularArbitrage extends Command
             return $params;
         }
 
-        // SELL: dump free base asset, stepped to LOT_SIZE.
+        // SELL: dump free base asset (post-fee buffer), stepped to LOT_SIZE.
         $balance = $balances !== null
             ? (float) ($balances[$coin->base_asset] ?? 0)
             : (float) (new Trade)->accountInformation($coin->base_asset);
+        // Leave a hair for fee/lock rounding so leg 2/3 don't -2010.
+        $balance = max(0.0, $balance * 0.999);
         $qty = floor($balance / $stepSize) * $stepSize;
         $params['quantity'] = $precision > 0
             ? number_format($qty, $precision, '.', '')
             : (string) (int) $qty;
 
         return $params;
+    }
+
+    /**
+     * Live ticket size: min(desired, freeUSDT×0.99 − reserve).
+     */
+    protected function clampLiveCapital(float $desired): float
+    {
+        if ($desired <= 0) {
+            return 0.0;
+        }
+
+        $freeUsdt = (float) ((new Trade)->freeBalancesMap()['USDT'] ?? 0);
+        $reserve = (float) config('binance.usdt_reserve', 1);
+        $max = max(0.0, $freeUsdt * 0.99 - $reserve);
+
+        return round(min($desired, $max), 8);
+    }
+
+    protected function minExecuteProfitPct(CoinArbitrage $arb): float
+    {
+        $base = (float) config('binance.min_execute_profit_pct', 0.45);
+        if (! $this->triangleTouchesIlliquid($arb)) {
+            return $base;
+        }
+
+        return max($base, (float) config('binance.illiquid_min_execute_profit_pct', 1.0));
+    }
+
+    protected function triangleTouchesIlliquid(CoinArbitrage $arb): bool
+    {
+        $junk = config('binance.illiquid_assets', []);
+        if (! is_array($junk) || $junk === []) {
+            return false;
+        }
+
+        $assets = [];
+        foreach ([$arb->coin_one, $arb->coin_two, $arb->coin_three] as $coin) {
+            if (! $coin) {
+                continue;
+            }
+            $assets[] = strtoupper((string) $coin->base_asset);
+            $assets[] = strtoupper((string) $coin->quote_asset);
+        }
+
+        return array_intersect(array_filter($assets), array_map('strtoupper', $junk)) !== [];
+    }
+
+    protected function liveTradeCooldownActive(int $coinArbitrageId): bool
+    {
+        return Cache::has('live_trade:cooldown:global')
+            || Cache::has('live_trade:cooldown:arb:'.$coinArbitrageId);
+    }
+
+    protected function armPartialCooldown(int $coinArbitrageId): void
+    {
+        $minutes = max(1, (int) config('binance.partial_cooldown_minutes', 20));
+        Cache::put('live_trade:cooldown:global', 1, now()->addMinutes($minutes));
+        Cache::put('live_trade:cooldown:arb:'.$coinArbitrageId, 1, now()->addMinutes($minutes));
+        $this->warn("Partial cooldown armed for {$minutes}m (global + arb #{$coinArbitrageId})");
+    }
+
+    protected function unwindAfterPartial(): void
+    {
+        $this->warn('True partial — running binance:sweep-usdt --execute to recover USDT');
+
+        try {
+            Artisan::call('binance:sweep-usdt', ['--execute' => true]);
+            $output = trim(Artisan::output());
+            if ($output !== '') {
+                foreach (preg_split("/\r\n|\n|\r/", $output) as $line) {
+                    if ($line !== '') {
+                        $this->line('  [unwind] '.$line);
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->error('Post-partial unwind failed: '.$e->getMessage());
+            report($e);
+        }
     }
 }
